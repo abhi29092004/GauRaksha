@@ -1,41 +1,65 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func, extract
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timedelta
 
 from database import get_db
-from models import FinanceRecord, Buyer, Cattle, MilkTest
+from auth import get_current_user
+from models import FinanceRecord, Buyer, Cattle, MilkTest, User
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
+
+
+def _validate_farm_records(
+    db: Session,
+    farm_id: int,
+    cattle_id: Optional[int] = None,
+    milk_test_id: Optional[int] = None,
+) -> None:
+    if cattle_id is not None and db.query(Cattle.id).filter(
+        Cattle.id == cattle_id,
+        Cattle.farm_id == farm_id,
+    ).first() is None:
+        raise HTTPException(404, "Animal not found")
+    if milk_test_id is not None and db.query(MilkTest.id).filter(
+        MilkTest.id == milk_test_id,
+        MilkTest.farm_id == farm_id,
+    ).first() is None:
+        raise HTTPException(404, "Milk test not found")
 
 
 # ── Pydantic schemas ──────────────────────────────────────────────────────────
 class MilkSaleInput(BaseModel):
-    cattle_id:       Optional[int] = None
-    litres:          float
-    price_per_litre: float
-    buyer_name:      Optional[str] = None
-    milk_test_id:    Optional[int] = None
+    cattle_id:       Optional[int] = Field(default=None, gt=0)
+    litres:          float = Field(gt=0, le=100000)
+    price_per_litre: float = Field(gt=0, le=1000000)
+    buyer_name:      Optional[str] = Field(default=None, max_length=200)
+    milk_test_id:    Optional[int] = Field(default=None, gt=0)
 
 class ExpenseInput(BaseModel):
-    cattle_id:   Optional[int] = None
-    record_type: str    # feed / medicine / equipment / other
-    description: str
-    amount:      float
+    cattle_id:   Optional[int] = Field(default=None, gt=0)
+    record_type: str = Field(min_length=1, max_length=50)
+    description: str = Field(min_length=1, max_length=500)
+    amount:      float = Field(gt=0, le=100000000)
 
 class BuyerCreate(BaseModel):
-    name:       str
-    phone:      Optional[str] = None
-    location:   Optional[str] = None
-    buyer_type: Optional[str] = "individual"
-    avg_price:  Optional[float] = None
+    name:       str = Field(min_length=1, max_length=200)
+    phone:      Optional[str] = Field(default=None, max_length=40)
+    location:   Optional[str] = Field(default=None, max_length=200)
+    buyer_type: Optional[str] = Field(default="individual", max_length=50)
+    avg_price:  Optional[float] = Field(default=None, ge=0, le=1000000)
 
 
 # ── Milk sale ─────────────────────────────────────────────────────────────────
 @router.post("/milk-sale", summary="Record a milk sale — auto-attaches purity cert if available")
-def record_milk_sale(payload: MilkSaleInput, db: Session = Depends(get_db)):
+def record_milk_sale(
+    payload: MilkSaleInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _validate_farm_records(db, user.farm_id, payload.cattle_id, payload.milk_test_id)
     total = round(payload.litres * payload.price_per_litre, 2)
 
     # Auto-attach latest passed milk test if not specified
@@ -43,7 +67,11 @@ def record_milk_sale(payload: MilkSaleInput, db: Session = Depends(get_db)):
     if not test_id and payload.cattle_id:
         latest_test = (
             db.query(MilkTest)
-            .filter(MilkTest.cattle_id == payload.cattle_id, MilkTest.verdict == "pass")
+            .filter(
+                MilkTest.cattle_id == payload.cattle_id,
+                MilkTest.verdict == "pass",
+                MilkTest.farm_id == user.farm_id,
+            )
             .order_by(MilkTest.tested_at.desc())
             .first()
         )
@@ -59,6 +87,7 @@ def record_milk_sale(payload: MilkSaleInput, db: Session = Depends(get_db)):
         price_per_litre = payload.price_per_litre,
         buyer_name      = payload.buyer_name,
         milk_test_id    = test_id,
+        farm_id         = user.farm_id,
     )
     db.add(record)
     db.commit()
@@ -75,12 +104,18 @@ def record_milk_sale(payload: MilkSaleInput, db: Session = Depends(get_db)):
 
 
 @router.post("/expense", summary="Record an expense (feed, medicine, etc.)")
-def record_expense(payload: ExpenseInput, db: Session = Depends(get_db)):
+def record_expense(
+    payload: ExpenseInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _validate_farm_records(db, user.farm_id, payload.cattle_id)
     record = FinanceRecord(
         cattle_id   = payload.cattle_id,
         record_type = payload.record_type,
         description = payload.description,
         amount      = -abs(payload.amount),   # always negative
+        farm_id     = user.farm_id,
     )
     db.add(record)
     db.commit()
@@ -93,10 +128,13 @@ def record_expense(payload: ExpenseInput, db: Session = Depends(get_db)):
 def get_ledger(
     record_type: Optional[str] = None,
     cattle_id:   Optional[int] = None,
-    limit:       int = 50,
+    limit:       int = Query(default=50, ge=1, le=500),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    q = db.query(FinanceRecord)
+    if cattle_id is not None:
+        _validate_farm_records(db, user.farm_id, cattle_id)
+    q = db.query(FinanceRecord).filter(FinanceRecord.farm_id == user.farm_id)
     if record_type:
         q = q.filter(FinanceRecord.record_type == record_type)
     if cattle_id:
@@ -107,10 +145,19 @@ def get_ledger(
 
 # ── P&L report ────────────────────────────────────────────────────────────────
 @router.get("/pl-report", summary="Monthly profit-and-loss report")
-def pl_report(year: int = datetime.now().year, month: int = datetime.now().month, db: Session = Depends(get_db)):
+def pl_report(
+    year: int = Query(default=None, ge=2000, le=2100),
+    month: int = Query(default=None, ge=1, le=12),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = datetime.now()
+    year = year or now.year
+    month = month or now.month
     records = (
         db.query(FinanceRecord)
         .filter(
+            FinanceRecord.farm_id == user.farm_id,
             extract("year",  FinanceRecord.created_at) == year,
             extract("month", FinanceRecord.created_at) == month,
         )
@@ -122,15 +169,22 @@ def pl_report(year: int = datetime.now().year, month: int = datetime.now().month
     net      = income + expenses
 
     breakdown = {}
+    milk_litres = 0.0
     for r in records:
         t = r.record_type
         breakdown[t] = breakdown.get(t, 0) + r.amount
+        if t == "milk_sale" and r.litres is not None:
+            milk_litres += r.litres
 
     return {
         "period":    f"{year}-{month:02d}",
+        "year":      year,
+        "month":     month,
         "income":    round(income, 2),
         "expenses":  round(abs(expenses), 2),
+        "net":       round(net, 2),
         "net_profit": round(net, 2),
+        "milk_litres": round(milk_litres, 1),
         "profitable": net > 0,
         "breakdown": {k: round(v, 2) for k, v in breakdown.items()},
         "transaction_count": len(records),
@@ -139,12 +193,15 @@ def pl_report(year: int = datetime.now().year, month: int = datetime.now().month
 
 # ── Per-animal profitability ranking ─────────────────────────────────────────
 @router.get("/animal-ranking", summary="Per-animal profitability ranking")
-def animal_ranking(db: Session = Depends(get_db)):
-    cattle_list = db.query(Cattle).all()
+def animal_ranking(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    cattle_list = db.query(Cattle).filter(Cattle.farm_id == user.farm_id).all()
     ranking = []
 
     for cow in cattle_list:
-        records = db.query(FinanceRecord).filter(FinanceRecord.cattle_id == cow.id).all()
+        records = db.query(FinanceRecord).filter(
+            FinanceRecord.cattle_id == cow.id,
+            FinanceRecord.farm_id == user.farm_id,
+        ).all()
         income  = sum(r.amount for r in records if r.amount > 0)
         expense = sum(r.amount for r in records if r.amount < 0)
         net     = income + expense
@@ -169,95 +226,74 @@ def animal_ranking(db: Session = Depends(get_db)):
     return {"animals": ranking, "total_cattle": len(ranking)}
 
 
-# ── Price forecast using Prophet ──────────────────────────────────────────────
-@router.get("/price-forecast", summary="Milk price forecast for next 30 days")
-def price_forecast(db: Session = Depends(get_db)):
-    try:
-        from prophet import Prophet
-        import pandas as pd
-
-        records = (
-            db.query(FinanceRecord)
-            .filter(FinanceRecord.record_type == "milk_sale", FinanceRecord.price_per_litre.isnot(None))
-            .order_by(FinanceRecord.created_at)
-            .all()
-        )
-
-        if len(records) < 10:
-            return _mock_forecast()
-
-        df = pd.DataFrame([
-            {"ds": r.created_at.date(), "y": r.price_per_litre}
-            for r in records
-        ])
-        df = df.groupby("ds").mean().reset_index()
-        df["ds"] = pd.to_datetime(df["ds"])
-
-        model = Prophet(yearly_seasonality=True, weekly_seasonality=True)
-        model.fit(df)
-
-        future = model.make_future_dataframe(periods=30)
-        forecast = model.predict(future)
-
-        result = forecast[["ds", "yhat", "yhat_lower", "yhat_upper"]].tail(30)
-        return {
-            "forecast": [
-                {
-                    "date":       row["ds"].strftime("%Y-%m-%d"),
-                    "predicted":  round(row["yhat"], 2),
-                    "lower":      round(row["yhat_lower"], 2),
-                    "upper":      round(row["yhat_upper"], 2),
-                }
-                for _, row in result.iterrows()
-            ],
-            "source": "prophet",
-        }
-
-    except Exception as e:
-        return _mock_forecast()
-
-
-def _mock_forecast():
-    import random
-    base = 35.0
-    today = datetime.now()
-    return {
-        "forecast": [
-            {
-                "date":      (today + timedelta(days=i)).strftime("%Y-%m-%d"),
-                "predicted": round(base + random.uniform(-3, 5) + i * 0.05, 2),
-                "lower":     round(base - 4 + i * 0.05, 2),
-                "upper":     round(base + 7 + i * 0.05, 2),
-            }
-            for i in range(1, 31)
-        ],
-        "source": "mock (add more sales data for real forecast)",
-    }
-
-
 # ── Buyers directory ──────────────────────────────────────────────────────────
 @router.post("/buyers", summary="Add a buyer to directory")
-def add_buyer(payload: BuyerCreate, db: Session = Depends(get_db)):
-    buyer = Buyer(**payload.dict())
+def add_buyer(
+    payload: BuyerCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    buyer = Buyer(**payload.model_dump(), farm_id=user.farm_id)
     db.add(buyer)
     db.commit()
     db.refresh(buyer)
     return buyer
 
 @router.get("/buyers", summary="List all buyers")
-def list_buyers(db: Session = Depends(get_db)):
-    return db.query(Buyer).all()
+def list_buyers(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return db.query(Buyer).filter(Buyer.farm_id == user.farm_id).all()
 
 
 # ── Dashboard summary ─────────────────────────────────────────────────────────
 @router.get("/dashboard", summary="Finance dashboard summary")
-def finance_dashboard(db: Session = Depends(get_db)):
+def finance_dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     today = datetime.now()
-    all_records = db.query(FinanceRecord).all()
-    today_records = [r for r in all_records if r.created_at and r.created_at.date() == today.date()]
-    month_records = [
-        r for r in all_records
-        if r.created_at and r.created_at.year == today.year and r.created_at.month == today.month
+    today_start = datetime.combine(today.date(), datetime.min.time())
+    tomorrow_start = today_start + timedelta(days=1)
+    today_records = (
+        db.query(FinanceRecord)
+        .filter(
+            FinanceRecord.farm_id == user.farm_id,
+            FinanceRecord.created_at >= today_start,
+            FinanceRecord.created_at < tomorrow_start,
+        )
+        .all()
+    )
+    month_records = (
+        db.query(FinanceRecord)
+        .filter(
+            FinanceRecord.farm_id == user.farm_id,
+            extract("year", FinanceRecord.created_at) == today.year,
+            extract("month", FinanceRecord.created_at) == today.month,
+        )
+        .all()
+    )
+    week_start = today.date() - timedelta(days=6)
+    daily_rows = (
+        db.query(
+            func.date(FinanceRecord.created_at).label("sale_date"),
+            func.sum(FinanceRecord.litres).label("litres"),
+            func.count(FinanceRecord.id).label("transactions"),
+        )
+        .filter(
+            FinanceRecord.farm_id == user.farm_id,
+            FinanceRecord.record_type == "milk_sale",
+            FinanceRecord.created_at >= datetime.combine(week_start, datetime.min.time()),
+            FinanceRecord.litres.isnot(None),
+        )
+        .group_by(func.date(FinanceRecord.created_at))
+        .all()
+    )
+    daily_sales = {str(row.sale_date): row for row in daily_rows}
+    daily_milk_sales = [
+        {
+            "date": (week_start + timedelta(days=offset)).isoformat(),
+            "litres": round(float(daily_sales.get((week_start + timedelta(days=offset)).isoformat()).litres or 0), 1)
+            if daily_sales.get((week_start + timedelta(days=offset)).isoformat()) else 0,
+            "transactions": int(daily_sales.get((week_start + timedelta(days=offset)).isoformat()).transactions)
+            if daily_sales.get((week_start + timedelta(days=offset)).isoformat()) else 0,
+        }
+        for offset in range(7)
     ]
 
     return {
@@ -271,7 +307,12 @@ def finance_dashboard(db: Session = Depends(get_db)):
             "net":      round(sum(r.amount for r in month_records), 2),
         },
         "total_milk_litres": round(
-            sum(r.litres for r in all_records if r.litres) or 0, 1
+            float(db.query(func.sum(FinanceRecord.litres)).filter(
+                FinanceRecord.farm_id == user.farm_id,
+                FinanceRecord.record_type == "milk_sale",
+                FinanceRecord.litres.isnot(None),
+            ).scalar() or 0), 1,
         ),
-        "total_buyers": db.query(Buyer).count(),
+        "daily_milk_sales": daily_milk_sales,
+        "total_buyers": db.query(Buyer).filter(Buyer.farm_id == user.farm_id).count(),
     }

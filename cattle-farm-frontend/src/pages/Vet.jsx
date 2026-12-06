@@ -1,321 +1,563 @@
-import { useState, useEffect } from 'react'
-import { vetAPI } from '../services/api'
+import { useCallback, useEffect, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  Copy,
+  Clock3,
+  LoaderCircle,
+  MapPin,
+  Navigation,
+  Phone,
+  RefreshCw,
+  ShieldCheck,
+  Stethoscope,
+  Video,
+} from 'lucide-react'
+import { healthAPI, vetAPI } from '../services/api'
+import { subscribeToVetUpdates } from '../services/socket'
+import './vet.css'
 
-const LEVEL_CARDS = [
-  { id:'ai',  emoji:'🤖', tag:'Level 01', label:'AI First Aid',   desc:'Instant advice from Gemma AI', color:'var(--green)' },
-  { id:'map', emoji:'📍', tag:'Level 02', label:'Vet Locations',  desc:'Real nearby clinics on the map', color:'var(--blue)' },
-]
+const formatDate = (value) => {
+  if (!value) return 'Date unavailable'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? 'Date unavailable'
+    : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+}
 
-// Farm reference location — used to center the map and the search radius.
-const FARM_LAT = 12.3
-const FARM_LNG = 76.6
-const MAP_EMBED_SRC = `https://www.google.com/maps?q=veterinary+clinic&ll=${FARM_LAT},${FARM_LNG}&z=12&output=embed`
-const MAP_LINK       = `https://www.google.com/maps/search/veterinary+clinic/@${FARM_LAT},${FARM_LNG},12z`
+const getErrorMessage = (error, fallback) => {
+  const detail = error.response?.data?.detail
+  return typeof detail === 'string' ? detail : fallback
+}
 
-// Cleans a phone string into something safe for a tel: link
-const telHref = (phone) => `tel:${String(phone).replace(/[^\d+]/g, '')}`
+const mapSearchUrl = (location) => {
+  const query = location
+    ? `veterinary clinic near ${location.lat},${location.lng}`
+    : 'veterinary clinic near me'
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`
+}
+
+const clinicMapUrl = (clinic) =>
+  `https://www.google.com/maps/dir/?api=1&destination=${clinic.lat},${clinic.lng}`
+
+const osmClinicUrl = (clinic) =>
+  `https://www.openstreetmap.org/${clinic.osm_type}/${clinic.osm_id}`
 
 export default function Vet() {
-  const [tab, setTab]         = useState('ai')
-  const [form, setForm]       = useState({ farmer_name:'', symptoms:'' })
-  const [result, setResult]   = useState(null)
-  const [loading, setLoading] = useState(false)
+  const [tab, setTab] = useState('guidance')
+  const [form, setForm] = useState({
+    cattle_id: '',
+    symptoms: '',
+    duration: '',
+  })
+  const [cattle, setCattle] = useState([])
+  const [cattleError, setCattleError] = useState('')
+  const [result, setResult] = useState(null)
+  const [formError, setFormError] = useState('')
+  const [guidanceLoading, setGuidanceLoading] = useState(false)
+  const [videoRoom, setVideoRoom] = useState(null)
+  const [videoError, setVideoError] = useState('')
+  const [videoLoading, setVideoLoading] = useState(false)
+  const [videoCopied, setVideoCopied] = useState(false)
 
-  const [vets, setVets]               = useState([])
-  const [vetsLoading, setVetsLoading] = useState(true)
+  const [location, setLocation] = useState(null)
+  const [clinics, setClinics] = useState([])
+  const [clinicError, setClinicError] = useState('')
+  const [clinicLoading, setClinicLoading] = useState(false)
 
-  // Load nearby vet doctors once on mount so a "call now" number is always ready,
-  // no matter which tab the farmer is on.
-  useEffect(() => {
-    (async () => {
-      try {
-        const r = await vetAPI.getNearbyVets(FARM_LAT, FARM_LNG)
-        setVets(r.data?.vets || [])
-      } catch (e) {
-        setVets([])
-      }
-      setVetsLoading(false)
-    })()
+  const [consultations, setConsultations] = useState([])
+  const [consultationError, setConsultationError] = useState('')
+  const [consultationsLoading, setConsultationsLoading] = useState(true)
+  const [realtimeConnected, setRealtimeConnected] = useState(false)
+  const [lastUpdated, setLastUpdated] = useState(null)
+
+  const loadConsultations = useCallback(async () => {
+    try {
+      const response = await vetAPI.getConsultations(20)
+      setConsultations(response.data)
+      setConsultationError('')
+      setLastUpdated(new Date())
+    } catch (error) {
+      setConsultationError(getErrorMessage(error, 'Could not load recent cases. Check your connection and try again.'))
+    } finally {
+      setConsultationsLoading(false)
+    }
   }, [])
 
-  const nearestVet = vets[0]
+  useEffect(() => {
+    let active = true
+    healthAPI.getCattle()
+      .then((response) => {
+        if (active) setCattle(response.data)
+      })
+      .catch(() => {
+        if (active) setCattleError('Animal records could not be loaded. You can still ask for guidance without selecting an animal.')
+      })
+    return () => { active = false }
+  }, [])
 
-  const getAI = async () => {
-    if (!form.symptoms.trim()) return alert('Describe symptoms first')
-    setLoading(true); setResult(null)
+  useEffect(() => {
+    loadConsultations()
+    const unsubscribe = subscribeToVetUpdates(loadConsultations, setRealtimeConnected)
+    const refreshTimer = window.setInterval(loadConsultations, 30000)
+
+    return () => {
+      window.clearInterval(refreshTimer)
+      unsubscribe()
+    }
+  }, [loadConsultations])
+
+  const submitSymptoms = async (event) => {
+    event.preventDefault()
+    const symptoms = form.symptoms.trim()
+    if (symptoms.length < 5) {
+      setFormError('Add a little more detail about what you are seeing (at least 5 characters).')
+      return
+    }
+
+    setFormError('')
+    setResult(null)
+    setGuidanceLoading(true)
+    const durationNote = form.duration ? `\n\nSymptoms started: ${form.duration}.` : ''
+
     try {
-      const r = await vetAPI.firstAid({ farmer_name: form.farmer_name || 'Farmer', symptoms: form.symptoms })
-      setResult(r.data)
-    } catch(e) { alert(e.response?.data?.detail || 'Error — is backend running on port 8000?') }
-    setLoading(false)
+      const response = await vetAPI.firstAid({
+        cattle_id: form.cattle_id ? Number(form.cattle_id) : null,
+        symptoms: `${symptoms}${durationNote}`,
+      })
+      setResult(response.data)
+      await loadConsultations()
+    } catch (error) {
+      setFormError(getErrorMessage(error, 'Could not save this case. Your notes are still here; check your connection and try again.'))
+    } finally {
+      setGuidanceLoading(false)
+    }
+  }
+
+  const searchNearbyClinics = () => {
+    setClinicError('')
+    if (!navigator.geolocation) {
+      setClinicError('Location sharing is not available in this browser. You can still search in Google Maps.')
+      return
+    }
+
+    setClinicLoading(true)
+    navigator.geolocation.getCurrentPosition(
+      async ({ coords }) => {
+        const nextLocation = { lat: coords.latitude, lng: coords.longitude }
+        setLocation(nextLocation)
+        try {
+          const response = await vetAPI.getNearbyVets(nextLocation.lat, nextLocation.lng)
+          setClinics(response.data.vets)
+        } catch (error) {
+          setClinics([])
+          setClinicError(getErrorMessage(error, 'Clinic listings are temporarily unavailable. Try the map search instead.'))
+        } finally {
+          setClinicLoading(false)
+        }
+      },
+      (error) => {
+        const message = error.code === error.PERMISSION_DENIED
+          ? 'Location access was declined. Allow it in your browser settings, or search in Google Maps.'
+          : error.code === error.TIMEOUT
+            ? 'Your location took too long to load. Try again or search in Google Maps.'
+            : 'Could not get your location. Check your device settings or search in Google Maps.'
+        setClinicError(message)
+        setClinicLoading(false)
+      },
+      { enableHighAccuracy: false, maximumAge: 60000, timeout: 12000 },
+    )
+  }
+
+  const createVideoRoom = async () => {
+    setVideoError('')
+    setVideoCopied(false)
+    setVideoLoading(true)
+    try {
+      const response = await vetAPI.createVideoRoom()
+      setVideoRoom(response.data)
+    } catch (error) {
+      setVideoError(getErrorMessage(error, 'A video room could not be created. Check your connection and try again.'))
+    } finally {
+      setVideoLoading(false)
+    }
+  }
+
+  const copyVideoLink = async () => {
+    if (!videoRoom?.url) return
+    try {
+      await navigator.clipboard.writeText(videoRoom.url)
+      setVideoCopied(true)
+      setVideoError('')
+    } catch {
+      setVideoError('Clipboard access is unavailable. Open the room link and copy it from the browser address bar.')
+    }
   }
 
   return (
-    <div style={{ padding: 'clamp(1rem,3vw,2rem)', maxWidth: 1160, margin: '0 auto' }}>
-
-      {/* ── Page Header ── */}
-      <div style={{ marginBottom: '1.25rem' }} className="animate-fade-up">
-        <div style={{
-          display: 'inline-flex', alignItems: 'center', gap: 8,
-          padding: '5px 16px', borderRadius: 24,
-          background: 'rgba(90,111,165,0.10)',
-          border: '1px solid rgba(90,111,165,0.26)',
-          fontFamily: 'JetBrains Mono, monospace',
-          fontSize: 10.5, letterSpacing: '0.13em', color: 'var(--blue)',
-          textTransform: 'uppercase', marginBottom: '1rem',
-        }}>
-          Module 02
+    <div className="vet-page">
+      <header className="vet-header">
+        <div>
+          <h1 className="font-display">Vet care</h1>
+          <p>Get cautious first-aid guidance, find a nearby clinic, and keep track of each case.</p>
         </div>
-        <h1 className="font-display" style={{
-          fontSize: 'clamp(26px,4.5vw,36px)',
-          fontWeight: 800, color: 'var(--text)',
-          letterSpacing: '-0.027em', lineHeight: 1.08, marginBottom: '0.6rem',
-        }}>
-          AI Vet & Consultation
-        </h1>
-        <p style={{ fontSize: 14, color: 'var(--text2)' }}>
-          AI first aid, then real veterinary clinics near your farm
+        <span className={`vet-connection ${realtimeConnected ? 'is-connected' : ''}`} role="status">
+          <span aria-hidden="true" />
+          {realtimeConnected ? 'Live case updates on' : 'Checking for case updates'}
+        </span>
+      </header>
+
+      <aside className="vet-safety" role="note">
+        <AlertTriangle size={21} aria-hidden="true" />
+        <p>
+          <strong>Severe symptoms need a veterinarian.</strong> If the animal is struggling to breathe,
+          has collapsed, is bleeding heavily, or is rapidly getting worse, contact a vet now.
+          This page cannot diagnose or treat an animal.
         </p>
-      </div>
+        <button type="button" className="vet-text-button" onClick={() => setTab('clinics')}>
+          Find a clinic
+        </button>
+      </aside>
 
-      {/* ── Emergency Call Strip — always visible, always dial-able ── */}
-      <div className="animate-fade-up" style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        flexWrap: 'wrap', gap: 12,
-        padding: '14px 18px', borderRadius: 14, marginBottom: '1.75rem',
-        background: 'var(--red-dim)', border: '1px solid rgba(193,68,58,0.28)',
-      }}>
-        <div style={{ display:'flex', alignItems:'center', gap:12, minWidth: 0 }}>
-          <div style={{
-            width: 40, height: 40, borderRadius: '50%', flexShrink: 0,
-            background: 'rgba(193,68,58,0.16)', border: '1px solid rgba(193,68,58,0.32)',
-            display:'flex', alignItems:'center', justifyContent:'center', fontSize: 18,
-          }}>🚨</div>
-          <div style={{ minWidth: 0 }}>
-            <p style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text)' }}>
-              {vetsLoading ? 'Finding nearest vet…' : nearestVet ? `Nearest vet: ${nearestVet.name}` : 'No vet found nearby'}
-            </p>
-            <p style={{ fontSize: 11.5, color: 'var(--text3)' }}>
-              {nearestVet ? `${nearestVet.distance_km} km away · ${nearestVet.available ? 'Available now' : 'May be unavailable'}` : 'Call any time for urgent cattle issues'}
-            </p>
-          </div>
-        </div>
-        <a
-          href={nearestVet ? telHref(nearestVet.phone) : undefined}
-          className="btn-primary"
-          style={{
-            textDecoration: 'none', flexShrink: 0, fontSize: 13, padding: '10px 18px',
-            background: 'var(--red)', borderColor: 'var(--red)',
-            opacity: nearestVet ? 1 : 0.5, pointerEvents: nearestVet ? 'auto' : 'none',
-          }}
+      <div className="vet-tabs" role="group" aria-label="Vet care options">
+        <button
+          type="button"
+          id="vet-tab-guidance"
+          aria-pressed={tab === 'guidance'}
+          aria-controls="vet-panel-guidance"
+          className={tab === 'guidance' ? 'is-active' : ''}
+          onClick={() => setTab('guidance')}
         >
-          📞 Call Vet Now
-        </a>
+          <Stethoscope size={17} aria-hidden="true" />
+          AI guidance
+        </button>
+        <button
+          type="button"
+          id="vet-tab-clinics"
+          aria-pressed={tab === 'clinics'}
+          aria-controls="vet-panel-clinics"
+          className={tab === 'clinics' ? 'is-active' : ''}
+          onClick={() => setTab('clinics')}
+        >
+          <MapPin size={17} aria-hidden="true" />
+          Clinics
+        </button>
+        <button
+          type="button"
+          id="vet-tab-video"
+          aria-pressed={tab === 'video'}
+          aria-controls="vet-panel-video"
+          className={tab === 'video' ? 'is-active' : ''}
+          onClick={() => setTab('video')}
+        >
+          <Video size={17} aria-hidden="true" />
+          Video room
+        </button>
       </div>
 
-      {/* ── Level Selector Cards (LP grid style) ── */}
-      <div style={{
-        display: 'grid', gridTemplateColumns: 'repeat(2,1fr)',
-        gap: 1,
-        background: 'rgba(255,255,255,0.04)',
-        borderRadius: 16, overflow: 'hidden',
-        border: '1px solid var(--border)',
-        marginBottom: '1.75rem',
-      }}>
-        {LEVEL_CARDS.map(({ id, emoji, tag, label, desc, color }, i) => (
-          <button
-            key={id}
-            onClick={() => setTab(id)}
-            style={{
-              padding: '1.5rem 1.25rem', textAlign: 'left', cursor: 'pointer',
-              background: tab === id ? `color-mix(in srgb, ${color} 8%, var(--card))` : 'var(--card)',
-              border: 'none',
-              borderRight: i < LEVEL_CARDS.length - 1 ? '1px solid var(--border)' : 'none',
-              outline: tab === id ? `1px solid color-mix(in srgb, ${color} 30%, transparent)` : 'none',
-              outlineOffset: -1,
-              transition: 'background 0.2s',
-            }}
-          >
-            <div style={{
-              width: 42, height: 42, borderRadius: 10,
-              background: tab === id ? `color-mix(in srgb, ${color} 14%, transparent)` : 'var(--bg2)',
-              border: `1px solid ${tab === id ? `color-mix(in srgb, ${color} 28%, transparent)` : 'var(--border)'}`,
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: 20, marginBottom: '0.85rem',
-            }}>
-              {emoji}
-            </div>
-            <p style={{
-              fontSize: 10, fontFamily: 'JetBrains Mono,monospace',
-              color: tab === id ? color : 'var(--text3)',
-              letterSpacing: '0.1em', textTransform: 'uppercase', marginBottom: 5,
-            }}>{tag}</p>
-            <p className="font-display" style={{ fontSize: 14, fontWeight: 700, color: tab === id ? 'var(--text)' : 'var(--text2)', marginBottom: 4 }}>{label}</p>
-            <p style={{ fontSize: 12, color: 'var(--text3)', lineHeight: 1.5 }}>{desc}</p>
-          </button>
-        ))}
-      </div>
-
-      {/* ══ AI FIRST AID ══ */}
-      {tab === 'ai' && (
-        <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(320px,1fr))', gap:'1.5rem' }}
-             className="animate-fade-up">
-          <div className="card" style={{ padding:'1.75rem' }}>
-            <p className="section-tag">AI Diagnosis</p>
-            <h3 className="font-display" style={{ fontSize:17, fontWeight:700, color:'var(--text)', marginBottom:'1.5rem' }}>
-              Describe Symptoms
-            </h3>
-            <div style={{ marginBottom:14 }}>
-              <label>Your Name</label>
-              <input placeholder="Farmer name" value={form.farmer_name} onChange={e => setForm({...form, farmer_name:e.target.value})} />
-            </div>
-            <div style={{ marginBottom:20 }}>
-              <label>Symptoms *</label>
-              <textarea rows={5}
-                placeholder="e.g. Cow not eating, temperature 40.5°C, breathing fast…"
-                value={form.symptoms}
-                onChange={e => setForm({...form, symptoms:e.target.value})}
-                style={{ resize:'vertical' }} />
-            </div>
-            <button className="btn-primary" style={{ width:'100%', justifyContent:'center', padding:'11px 20px' }}
-              onClick={getAI} disabled={loading}>
-              {loading ? '⏳ Asking Gemma AI…' : '🤖 Get AI First Aid'}
-            </button>
-            <p style={{ fontSize:10.5, color:'var(--text3)', marginTop:10, textAlign:'center', fontFamily:'JetBrains Mono,monospace', letterSpacing:'0.05em' }}>
-              Powered by Gemma via Ollama — runs locally
-            </p>
-          </div>
-
-          <div className="card" style={{ padding:'1.75rem' }}>
-            {result ? (
+      {tab === 'guidance' ? (
+        <section
+          id="vet-panel-guidance"
+          aria-label="First-aid guidance form"
+          className="vet-guidance-grid"
+        >
+          <form className="vet-panel vet-form" onSubmit={submitSymptoms}>
+            <div className="vet-panel-heading">
               <div>
-                <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:16 }}>
-                  <div style={{ width:8, height:8, borderRadius:'50%', background:'var(--green)', flexShrink:0 }} />
-                  <p className="font-display" style={{ fontWeight:700, fontSize:16, color:'var(--text)' }}>Gemma AI Response</p>
-                </div>
-                <div style={{
-                  padding:'1rem 1.1rem', borderRadius:10,
-                  background:'var(--green-dim)', border:'1px solid rgba(47,143,124,0.18)',
-                  color:'var(--text)', fontSize:13, lineHeight:1.8,
-                  whiteSpace:'pre-wrap', maxHeight:260, overflowY:'auto', marginBottom:16,
-                }}>
-                  {result.ai_response}
-                </div>
-
-                {/* Direct call-through to a real vet for treatment advice */}
-                {nearestVet && (
-                  <a href={telHref(nearestVet.phone)} style={{
-                    display:'flex', alignItems:'center', justifyContent:'space-between', gap:10,
-                    padding:'12px 14px', borderRadius:10, marginBottom:12, textDecoration:'none',
-                    background:'var(--red-dim)', border:'1px solid rgba(193,68,58,0.28)',
-                  }}>
-                    <span style={{ fontSize:12.5, color:'var(--text)' }}>
-                      Confirm treatment with <strong>{nearestVet.name}</strong> ({nearestVet.distance_km} km)
-                    </span>
-                    <span style={{ fontSize:12.5, fontWeight:700, color:'var(--red)', whiteSpace:'nowrap' }}>📞 Call</span>
-                  </a>
-                )}
-
-                <button className="btn-primary" style={{ width:'100%', justifyContent:'center' }} onClick={() => setTab('map')}>
-                  📍 View Vet Locations Near Me
-                </button>
+                <h2>Tell us what you have noticed</h2>
+                <p>Clear details help the guidance service give a more useful response.</p>
               </div>
+              <ShieldCheck size={21} aria-hidden="true" />
+            </div>
+
+            <div>
+              <label htmlFor="vet-cattle">Animal <span>(optional)</span></label>
+              <select
+                id="vet-cattle"
+                name="cattle_id"
+                value={form.cattle_id}
+                onChange={(event) => setForm({ ...form, cattle_id: event.target.value })}
+              >
+                <option value="">Do not link to an animal</option>
+                {cattle.map((animal) => (
+                  <option key={animal.id} value={animal.id}>
+                    {animal.name ? `${animal.name} · ` : ''}{animal.tag_number}
+                  </option>
+                ))}
+              </select>
+              {cattleError && <p className="vet-field-note">{cattleError}</p>}
+            </div>
+
+            <div>
+              <label htmlFor="vet-duration">When did this start? <span>(optional)</span></label>
+              <select
+                id="vet-duration"
+                name="duration"
+                value={form.duration}
+                onChange={(event) => setForm({ ...form, duration: event.target.value })}
+              >
+                <option value="">Choose a time</option>
+                <option value="within the last 6 hours">Within the last 6 hours</option>
+                <option value="6 to 24 hours ago">6 to 24 hours ago</option>
+                <option value="more than a day ago">More than a day ago</option>
+                <option value="not sure">I am not sure</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="vet-symptoms">What is happening? <span>(required)</span></label>
+              <textarea
+                id="vet-symptoms"
+                name="symptoms"
+                rows={5}
+                maxLength={2000}
+                required
+                minLength={5}
+                value={form.symptoms}
+                onChange={(event) => setForm({ ...form, symptoms: event.target.value })}
+                placeholder="For example: not eating since morning, breathing faster than usual, or a swollen leg."
+                aria-describedby="vet-symptoms-help"
+              />
+              <p id="vet-symptoms-help" className="vet-field-note">
+                Include changes in eating, movement, breathing, and temperature if known.
+              </p>
+            </div>
+
+            {formError && <p className="vet-inline-error" role="alert">{formError}</p>}
+            <button type="submit" className="vet-primary-button" disabled={guidanceLoading}>
+              {guidanceLoading
+                ? <><LoaderCircle size={17} className="vet-spinner" aria-hidden="true" /> Preparing guidance…</>
+                : <><Stethoscope size={17} aria-hidden="true" /> Get first-aid guidance</>}
+            </button>
+            <p className="vet-privacy-note">
+              Notes are saved with this case. They are sent to the server’s configured Ollama service (local by default); avoid personal information.
+            </p>
+          </form>
+
+          <section className="vet-panel vet-result" aria-live="polite">
+            {result ? (
+              <>
+                <div className="vet-panel-heading">
+                  <div>
+                    <p className="vet-result-label">
+                      {result.guidance_source === 'offline' ? 'Guidance service unavailable' : 'AI first-aid guidance'}
+                    </p>
+                    <h2>{result.guidance_source === 'offline' ? 'Please contact a veterinarian' : 'What you can do next'}</h2>
+                  </div>
+                  <span className="vet-case-id">Case #{result.consultation_id}</span>
+                </div>
+                <div className="vet-guidance-copy">{result.ai_response}</div>
+                {result.guidance_source !== 'offline' && (
+                  <p className="vet-disclaimer">
+                    AI responses can be wrong. This is general information, not a diagnosis or treatment plan; confirm next steps with a veterinarian.
+                  </p>
+                )}
+                <button type="button" className="vet-secondary-button" onClick={() => setTab('clinics')}>
+                  <MapPin size={17} aria-hidden="true" />
+                  Find a nearby clinic
+                </button>
+              </>
             ) : (
-              <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:320 }}>
-                <div style={{
-                  width:80, height:80, borderRadius:'50%',
-                  background:'rgba(90,111,165,0.1)', border:'1px solid rgba(90,111,165,0.2)',
-                  display:'flex', alignItems:'center', justifyContent:'center',
-                  fontSize:38, marginBottom:18,
-                }}>🤖</div>
-                <p style={{ color:'var(--text)', fontSize:15, fontWeight:600, fontFamily:'Syne,sans-serif' }}>Ready to diagnose</p>
-                <p style={{ color:'var(--text3)', fontSize:12.5, marginTop:6, textAlign:'center', lineHeight:1.6 }}>
-                  Describe the cattle's symptoms<br/>and get instant AI advice
-                </p>
+              <div className="vet-empty-guidance">
+                <span className="vet-empty-icon"><Stethoscope size={25} aria-hidden="true" /></span>
+                <h2>Guidance will appear here</h2>
+                <p>Describe the changes you have noticed. The result will be saved as a case for later reference.</p>
               </div>
             )}
+          </section>
+        </section>
+      ) : tab === 'clinics' ? (
+        <section
+          id="vet-panel-clinics"
+          aria-label="Nearby veterinary clinics"
+          className="vet-clinics-panel"
+        >
+          <div className="vet-clinic-search">
+            <div>
+              <h2>Find veterinary clinics near you</h2>
+              <p>Share your location to search real clinic listings from OpenStreetMap.</p>
+            </div>
+            <button type="button" className="vet-primary-button" onClick={searchNearbyClinics} disabled={clinicLoading}>
+              {clinicLoading
+                ? <><LoaderCircle size={17} className="vet-spinner" aria-hidden="true" /> Searching nearby…</>
+                : <><Navigation size={17} aria-hidden="true" /> Use my location</>}
+            </button>
           </div>
-        </div>
-      )}
 
-      {/* ══ VET LOCATIONS — doctor contact cards + real Google Map ══ */}
-      {tab === 'map' && (
-        <div className="animate-fade-up">
+          <p className="vet-location-disclosure">
+            Your location is requested only when you press the button. If allowed, approximate coordinates go to OpenStreetMap data services for the search. Google Maps receives them only if you choose to open its map link.
+          </p>
 
-          {/* Doctor contact cards — direct call, anytime */}
-          <p className="section-tag" style={{ marginBottom: 10 }}>Nearby Vet Doctors</p>
-          {vetsLoading ? (
-            <p style={{ fontSize:12.5, color:'var(--text3)', marginBottom:'1.25rem' }}>Loading nearby vets…</p>
-          ) : vets.length === 0 ? (
-            <p style={{ fontSize:12.5, color:'var(--text3)', marginBottom:'1.25rem' }}>No vets found nearby right now.</p>
-          ) : (
-            <div style={{
-              display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(240px,1fr))',
-              gap:'1rem', marginBottom:'1.5rem',
-            }}>
-              {vets.map((v, i) => (
-                <div key={i} className="card" style={{ padding:'1.1rem 1.2rem' }}>
-                  <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', gap:8, marginBottom:10 }}>
-                    <div>
-                      <p className="font-display" style={{ fontSize:14.5, fontWeight:700, color:'var(--text)' }}>{v.name}</p>
-                      <p style={{ fontSize:11.5, color:'var(--text3)', marginTop:2 }}>{v.distance_km} km away</p>
-                    </div>
-                    <span style={{
-                      fontSize:10, fontWeight:700, padding:'3px 9px', borderRadius:20,
-                      textTransform:'uppercase', letterSpacing:'0.05em', whiteSpace:'nowrap',
-                      background: v.available ? 'var(--green-dim)' : 'var(--amber-dim)',
-                      color: v.available ? 'var(--green)' : 'var(--amber)',
-                      border: `1px solid ${v.available ? 'rgba(47,143,124,0.3)' : 'rgba(193,117,46,0.3)'}`,
-                    }}>
-                      {v.available ? 'Available' : 'Busy'}
-                    </span>
-                  </div>
-                  <a href={telHref(v.phone)} className="btn-primary" style={{
-                    width:'100%', justifyContent:'center', textDecoration:'none',
-                    fontSize:12.5, padding:'9px 14px',
-                  }}>
-                    📞 Call {v.phone}
-                  </a>
-                </div>
-              ))}
+          {clinicError && (
+            <div className="vet-inline-error" role="alert">
+              <span>{clinicError}</span>
+              <a href={mapSearchUrl(location)} target="_blank" rel="noreferrer">
+                Search Google Maps <ArrowUpRight size={15} aria-hidden="true" />
+              </a>
             </div>
           )}
 
-          <div style={{
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            flexWrap: 'wrap', gap: 10, marginBottom: '1.1rem',
-          }}>
-            <p style={{ fontSize:13, color:'var(--text2)' }}>
-              Veterinary clinics near your farm — pan and zoom to explore, or open directly in Google Maps.
-            </p>
-            <a
-              href={MAP_LINK}
-              target="_blank"
-              rel="noreferrer"
-              className="btn-primary"
-              style={{ textDecoration: 'none', fontSize: 12.5, padding: '9px 16px', flexShrink: 0 }}
-            >
-              🧭 Open in Google Maps
-            </a>
-          </div>
+          {location && (
+            <div className="vet-location-summary">
+              <MapPin size={16} aria-hidden="true" />
+              <span>Search centered on your current location</span>
+              <a href={mapSearchUrl(location)} target="_blank" rel="noreferrer">
+                Open Google Maps <ArrowUpRight size={15} aria-hidden="true" />
+              </a>
+            </div>
+          )}
 
-          <div className="card" style={{ padding: 8, overflow: 'hidden' }}>
-            <iframe
-              title="Nearby veterinary clinics"
-              src={MAP_EMBED_SRC}
-              width="100%"
-              height="480"
-              style={{ border: 0, borderRadius: 12, display: 'block' }}
-              loading="lazy"
-              referrerPolicy="no-referrer-when-downgrade"
-            />
+          {clinicLoading ? (
+            <div className="vet-clinic-empty" role="status">
+              <LoaderCircle size={22} className="vet-spinner" aria-hidden="true" />
+              <p>Looking for nearby clinic listings…</p>
+            </div>
+          ) : clinics.length > 0 ? (
+            <>
+              <div className="vet-clinic-list" aria-label="Nearby veterinary clinics">
+                {clinics.map((clinic) => (
+                  <article className="vet-clinic-row" key={`${clinic.osm_type}-${clinic.osm_id}`}>
+                    <div className="vet-clinic-icon"><Stethoscope size={19} aria-hidden="true" /></div>
+                    <div className="vet-clinic-details">
+                      <h3>{clinic.name}</h3>
+                      <p>{clinic.distance_km} km away{clinic.address ? ` · ${clinic.address}` : ''}</p>
+                      {clinic.opening_hours && <p className="vet-clinic-hours">Hours listed: {clinic.opening_hours}</p>}
+                      {!clinic.phone && <p className="vet-clinic-hours">No phone number is listed for this clinic.</p>}
+                    </div>
+                    <div className="vet-clinic-actions">
+                      {clinic.phone && (
+                        <a className="vet-secondary-button" href={`tel:${clinic.phone.replace(/[^\d+]/g, '')}`}>
+                          <Phone size={16} aria-hidden="true" /> Call
+                        </a>
+                      )}
+                      <a className="vet-map-link" href={clinicMapUrl(clinic)} target="_blank" rel="noreferrer">
+                        Directions <ArrowUpRight size={15} aria-hidden="true" />
+                      </a>
+                      <a className="vet-source-link" href={osmClinicUrl(clinic)} target="_blank" rel="noreferrer">
+                        Listing details
+                      </a>
+                    </div>
+                  </article>
+                ))}
+              </div>
+              <p className="vet-attribution">Map data © OpenStreetMap contributors. Listings may be incomplete or out of date; call ahead to confirm.</p>
+            </>
+          ) : (
+            !clinicError && (
+              <div className="vet-clinic-empty">
+                <MapPin size={22} aria-hidden="true" />
+                <h3>{location ? 'No listings found nearby' : 'Location has not been shared'}</h3>
+                <p>
+                  {location
+                    ? 'Try Google Maps to look for clinics that are not listed in OpenStreetMap.'
+                    : 'Allow location access to search nearby, or search Google Maps without sharing it here.'}
+                </p>
+                <a className="vet-map-link" href={mapSearchUrl(location)} target="_blank" rel="noreferrer">
+                  Search Google Maps <ArrowUpRight size={15} aria-hidden="true" />
+                </a>
+              </div>
+            )
+          )}
+        </section>
+      ) : (
+        <section id="vet-panel-video" aria-label="Video room with a veterinarian" className="vet-video-panel">
+          <div className="vet-video-grid">
+            <div>
+              <h2>Meet a veterinarian online</h2>
+              <p>
+                Call a clinic from Nearby clinics first, then create a room and share its link with the veterinarian.
+                GauRaksha does not contact or invite a clinic automatically.
+              </p>
+              <p className="vet-video-warning">
+                Jitsi rooms are public and protected only by an unpredictable link. Anyone with the link may join;
+                do not post it publicly or share sensitive details.
+              </p>
+              <div className="vet-video-actions">
+                <button type="button" className="vet-primary-button" onClick={createVideoRoom} disabled={videoLoading}>
+                  {videoLoading
+                    ? <><LoaderCircle size={17} className="vet-spinner" aria-hidden="true" /> Creating room…</>
+                    : <><Video size={17} aria-hidden="true" /> {videoRoom ? 'Create a new room' : 'Create video room'}</>}
+                </button>
+                <button type="button" className="vet-secondary-button" onClick={() => setTab('clinics')}>
+                  <Phone size={16} aria-hidden="true" /> Find a clinic
+                </button>
+              </div>
+            </div>
+            <div className="vet-video-result" aria-live="polite">
+              {videoError && <p className="vet-inline-error" role="alert">{videoError}</p>}
+              {videoRoom ? (
+                <>
+                  <p className="vet-video-ready"><Check size={17} aria-hidden="true" /> Room link ready to share</p>
+                  <a className="vet-primary-button" href={videoRoom.url} target="_blank" rel="noopener noreferrer">
+                    <Video size={17} aria-hidden="true" /> Open video room
+                    <ArrowUpRight size={15} aria-hidden="true" />
+                  </a>
+                  <button type="button" className="vet-secondary-button" onClick={copyVideoLink}>
+                    <Copy size={16} aria-hidden="true" /> Copy room link
+                  </button>
+                  {videoCopied && <p className="vet-video-ready" role="status"><Check size={15} aria-hidden="true" /> Link copied</p>}
+                  <p className="vet-video-link">{videoRoom.url}</p>
+                  <p className="vet-video-note">{videoRoom.note}</p>
+                </>
+              ) : (
+                <p className="vet-video-note">Create a room when you are ready to share a call link with a veterinarian.</p>
+              )}
+            </div>
           </div>
-
-          <p style={{ fontSize: 11.5, color: 'var(--text3)', marginTop: 10 }}>
-            Map centered on your farm location. Tap any pin on Google Maps for phone numbers, hours and directions.
-          </p>
-        </div>
+        </section>
       )}
+
+      <section className="vet-history" aria-labelledby="vet-history-title">
+        <div className="vet-history-heading">
+          <div>
+            <h2 id="vet-history-title">Recent cases</h2>
+            <p>
+              {lastUpdated
+                ? `Updated ${formatDate(lastUpdated)}`
+                : 'Cases are saved to this farm’s records.'}
+            </p>
+          </div>
+          <button type="button" className="vet-refresh-button" onClick={loadConsultations} disabled={consultationsLoading}>
+            <RefreshCw size={16} aria-hidden="true" className={consultationsLoading ? 'vet-spinner' : ''} />
+            Refresh
+          </button>
+        </div>
+
+        {consultationError && (
+          <div className="vet-inline-error" role="alert">
+            <span>{consultationError}</span>
+            <button type="button" className="vet-text-button" onClick={loadConsultations}>Try again</button>
+          </div>
+        )}
+
+        {consultationsLoading ? (
+          <p className="vet-history-empty" role="status">Loading recent cases…</p>
+        ) : consultations.length === 0 ? (
+          !consultationError && <p className="vet-history-empty">No cases yet. First-aid requests will appear here.</p>
+        ) : (
+          <div className="vet-history-list">
+            {consultations.map((consultation) => (
+              <details className="vet-history-item" key={consultation.id}>
+                <summary>
+                  <span className="vet-history-status">{consultation.status || 'open'}</span>
+                  <span className="vet-history-summary">
+                    <strong>{consultation.cattle_id ? `Animal #${consultation.cattle_id}` : 'Unlinked animal'}</strong>
+                    <span>{consultation.symptoms}</span>
+                  </span>
+                  <span className="vet-history-date"><Clock3 size={14} aria-hidden="true" />{formatDate(consultation.created_at)}</span>
+                </summary>
+                {consultation.ai_response && (
+                  <div className="vet-history-response">
+                    <h3>Guidance saved with this case</h3>
+                    <p>{consultation.ai_response}</p>
+                  </div>
+                )}
+              </details>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   )
 }

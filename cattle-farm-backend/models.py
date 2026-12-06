@@ -1,20 +1,69 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, Text, ForeignKey
+from sqlalchemy import Column, Integer, String, Float, DateTime, Text, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from database import Base
 
 
+class Farm(Base):
+    __tablename__ = "farms"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    full_name = Column(String(100), nullable=False)
+    email = Column(String(254), nullable=False, unique=True)
+    phone = Column(String(40), nullable=False)
+    password_hash = Column(String(200), nullable=False)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, unique=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    token_hash = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class DemoSampleSeed(Base):
+    __tablename__ = "demo_sample_seeds"
+
+    id = Column(Integer, primary_key=True, index=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, unique=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class DemoSampleExpansion(Base):
+    __tablename__ = "demo_sample_expansions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    farm_id = Column(Integer, ForeignKey("farms.id"), nullable=False, unique=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 # ── Cattle ───────────────────────────────────────────────────────────────────
 class Cattle(Base):
     __tablename__ = "cattle"
+    __table_args__ = (
+        UniqueConstraint("farm_id", "tag_number", name="uq_cattle_farm_tag"),
+    )
 
     id         = Column(Integer, primary_key=True, index=True)
-    tag_number = Column(String, unique=True, index=True, nullable=False)
+    tag_number = Column(String, index=True, nullable=False)
     name       = Column(String)
     breed      = Column(String)
     age_years  = Column(Float)
     weight_kg  = Column(Float)
     farm_node  = Column(String, default="node_1")   # for federated learning
+    farm_id    = Column(Integer, ForeignKey("farms.id"), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
     health_records = relationship("HealthRecord", back_populates="cattle")
@@ -37,6 +86,7 @@ class HealthRecord(Base):
     risk_score        = Column(Float)      # 0–1  from ML model
     risk_label        = Column(String)     # low / medium / high
     farm_node         = Column(String)
+    farm_id           = Column(Integer, ForeignKey("farms.id"), nullable=True)
     recorded_at       = Column(DateTime, server_default=func.now())
 
     cattle = relationship("Cattle", back_populates="health_records")
@@ -56,6 +106,7 @@ class VetConsultation(Base):
     prescription    = Column(Text, nullable=True)
     med_cost        = Column(Float, default=0.0)
     status          = Column(String, default="open")   # open / closed
+    farm_id         = Column(Integer, ForeignKey("farms.id"), nullable=True)
     created_at      = Column(DateTime, server_default=func.now())
 
 
@@ -74,6 +125,7 @@ class MilkTest(Base):
     verdict         = Column(String)       # pass / fail
     purity_score    = Column(Float)        # 0–100
     certificate_path = Column(String, nullable=True)
+    farm_id         = Column(Integer, ForeignKey("farms.id"), nullable=True)
     tested_at       = Column(DateTime, server_default=func.now())
 
     cattle = relationship("Cattle", back_populates="milk_tests")
@@ -92,6 +144,7 @@ class FinanceRecord(Base):
     price_per_litre = Column(Float, nullable=True)
     buyer_name   = Column(String, nullable=True)
     milk_test_id = Column(Integer, ForeignKey("milk_tests.id"), nullable=True)
+    farm_id      = Column(Integer, ForeignKey("farms.id"), nullable=True)
     created_at   = Column(DateTime, server_default=func.now())
 
     cattle = relationship("Cattle", back_populates="finance_records")
@@ -107,4 +160,5 @@ class Buyer(Base):
     location     = Column(String)
     buyer_type   = Column(String)    # dairy / individual / cooperative
     avg_price    = Column(Float)
+    farm_id      = Column(Integer, ForeignKey("farms.id"), nullable=True)
     created_at   = Column(DateTime, server_default=func.now())

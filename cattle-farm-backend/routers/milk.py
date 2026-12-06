@@ -1,30 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
 import os
 
 from database import get_db
-from models import MilkTest, FinanceRecord
+from auth import get_current_user
+from models import Cattle, MilkTest, FinanceRecord, User
 
-import joblib
-import numpy as np
-
-_MILK_MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "ml", "milk_model.pkl")
-_milk_bundle = None
-
-def _load_milk_model():
-    global _milk_bundle
-    if os.path.exists(_MILK_MODEL_PATH):
-        _milk_bundle = joblib.load(_MILK_MODEL_PATH)
-        print(f"[Milk] Loaded ML classifier (accuracy={_milk_bundle['accuracy']})")
-    else:
-        print("[Milk] milk_model.pkl not found — using rule-based fallback.")
-
-_load_milk_model()
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 CERT_DIR = "certificates"
 os.makedirs(CERT_DIR, exist_ok=True)
@@ -32,32 +18,31 @@ os.makedirs(CERT_DIR, exist_ok=True)
 
 # ── Pydantic schemas ──────────────────────────────────────────────────────────
 class MilkTestInput(BaseModel):
-    cattle_id:     Optional[int] = None
-    fat_percent:   float   # standard: 3.5–6.0 %
-    snf_percent:   float   # standard: 8.0–9.0 %
-    ph_level:      float   # standard: 6.6–6.8
-    temperature:   float   # collection temp °C, ideal ≤ 10
-    adulteration:  float   # 0–1 sensor score (0 = clean)
-    bacteria_count: float  # CFU/ml × 10³ (safe: < 100)
+    cattle_id:      Optional[int] = Field(default=None, gt=0)
+    fat_percent:    float = Field(ge=0, le=20)
+    snf_percent:    float = Field(ge=0, le=20)
+    ph_level:        float = Field(ge=0, le=14)
+    temperature:    float = Field(ge=-20, le=100)
+    adulteration:   float = Field(ge=0, le=1)
+    bacteria_count: float = Field(ge=0)
 
 
-# ── ML purity classifier (rule-based, replace with trained model) ─────────────
+# ── Measurement-based quality screening ──────────────────────────────────────
 def classify_milk(data: MilkTestInput):
-    features = np.array([[
-        data.fat_percent, data.snf_percent, data.ph_level,
-        data.temperature, data.adulteration, data.bacteria_count,
-    ]])
-
-    if _milk_bundle is not None:
-        pipeline = _milk_bundle["pipeline"]
-        pred     = pipeline.predict(features)[0]
-        proba    = pipeline.predict_proba(features)[0]
-        label    = _milk_bundle["idx_map"][pred]   # "pass" or "fail"
-        score    = round(float(max(proba)) * 100, 1)
-        return label, score, []
-
-    # rule-based fallback (existing code stays here)
-    ...
+    reasons = []
+    checks = [
+        (3.5 <= data.fat_percent <= 6.0, "Fat reading is outside the configured 3.5–6.0% range."),
+        (8.0 <= data.snf_percent <= 9.0, "SNF reading is outside the configured 8.0–9.0% range."),
+        (6.6 <= data.ph_level <= 6.8, "pH reading is outside the configured 6.6–6.8 range."),
+        (data.temperature <= 10, "Sample temperature is above the configured 10°C threshold."),
+        (data.adulteration < 0.15, "Adulteration sensor reading is above the configured 0.15 threshold."),
+        (data.bacteria_count < 100, "Bacteria reading is at or above the configured 100 × 10³ CFU/ml threshold."),
+    ]
+    reasons.extend(message for passed, message in checks if not passed)
+    verdict = "pass" if not reasons else "fail"
+    passed_checks = len(checks) - len(reasons)
+    score = round(passed_checks / len(checks) * 100, 1)
+    return verdict, score, reasons
 
 # ── PDF certificate generator ─────────────────────────────────────────────────
 def generate_certificate(test: MilkTest, reasons: list) -> str:
@@ -75,8 +60,8 @@ def generate_certificate(test: MilkTest, reasons: list) -> str:
 
         # Header
         title_style = ParagraphStyle("title", parent=styles["Title"], fontSize=18, spaceAfter=6)
-        story.append(Paragraph("Milk Purity Certificate", title_style))
-        story.append(Paragraph("AI-Based Smart Cattle Farm Management System", styles["Normal"]))
+        story.append(Paragraph("Milk Quality Screening Report", title_style))
+        story.append(Paragraph("Instrument readings compared with configured screening ranges.", styles["Normal"]))
         story.append(Spacer(1, 0.5 * cm))
 
         # Verdict banner
@@ -86,7 +71,7 @@ def generate_certificate(test: MilkTest, reasons: list) -> str:
             textColor=verdict_color, fontSize=22
         )
         story.append(Paragraph(
-            f"VERDICT: {'PASSED' if test.verdict == 'pass' else 'FAILED'} — Purity Score: {test.purity_score}/100",
+            f"SCREENING: {'WITHIN RANGES' if test.verdict == 'pass' else 'CHECK REQUIRED'} — Readings in range: {test.purity_score}%",
             verdict_style
         ))
         story.append(Spacer(1, 0.5 * cm))
@@ -124,8 +109,12 @@ def generate_certificate(test: MilkTest, reasons: list) -> str:
 
         # Footer
         story.append(Paragraph(
-            f"Test ID: {test.id}  |  Tested: {test.tested_at.strftime('%d %b %Y %H:%M') if test.tested_at else 'N/A'}  |  Generated by AI Cattle Farm System",
+            f"Test ID: {test.id}  |  Tested: {test.tested_at.strftime('%d %b %Y %H:%M') if test.tested_at else 'N/A'}",
             styles["Normal"]
+        ))
+        story.append(Paragraph(
+            "Screening only. This report is not a laboratory result or regulatory certification.",
+            styles["Normal"],
         ))
         doc.build(story)
         return filename
@@ -135,8 +124,19 @@ def generate_certificate(test: MilkTest, reasons: list) -> str:
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
-@router.post("/test", summary="Run milk purity test + generate certificate")
-def run_milk_test(payload: MilkTestInput, db: Session = Depends(get_db)):
+@router.post("/test", summary="Screen milk readings and generate a report")
+def run_milk_test(
+    payload: MilkTestInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.cattle_id is not None:
+        animal = db.query(Cattle.id).filter(
+            Cattle.id == payload.cattle_id,
+            Cattle.farm_id == user.farm_id,
+        ).first()
+        if animal is None:
+            raise HTTPException(404, "Animal not found")
     verdict, purity_score, reasons = classify_milk(payload)
 
     test = MilkTest(
@@ -149,6 +149,7 @@ def run_milk_test(payload: MilkTestInput, db: Session = Depends(get_db)):
         bacteria_count = payload.bacteria_count,
         verdict        = verdict,
         purity_score   = purity_score,
+        farm_id        = user.farm_id,
     )
     db.add(test)
     db.commit()
@@ -165,13 +166,24 @@ def run_milk_test(payload: MilkTestInput, db: Session = Depends(get_db)):
         "purity_score":  purity_score,
         "issues":        reasons,
         "certificate":   f"/api/milk/certificate/{test.id}" if cert_path else None,
-        "message":       "Milk passed quality standards." if verdict == "pass" else "Milk failed. Do not sell this batch.",
+        "message": (
+            "Readings are within configured screening ranges; this is not a laboratory result."
+            if verdict == "pass"
+            else "One or more readings are outside screening ranges; arrange an appropriate follow-up test."
+        ),
     }
 
 
 @router.get("/certificate/{test_id}", summary="Download PDF certificate")
-def download_certificate(test_id: int, db: Session = Depends(get_db)):
-    test = db.query(MilkTest).filter(MilkTest.id == test_id).first()
+def download_certificate(
+    test_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    test = db.query(MilkTest).filter(
+        MilkTest.id == test_id,
+        MilkTest.farm_id == user.farm_id,
+    ).first()
     if not test:
         raise HTTPException(404, "Test not found")
     if not test.certificate_path or not os.path.exists(test.certificate_path):
@@ -184,8 +196,13 @@ def download_certificate(test_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/tests", summary="All milk tests")
-def list_tests(cattle_id: Optional[int] = None, verdict: Optional[str] = None, db: Session = Depends(get_db)):
-    q = db.query(MilkTest)
+def list_tests(
+    cattle_id: Optional[int] = None,
+    verdict: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    q = db.query(MilkTest).filter(MilkTest.farm_id == user.farm_id)
     if cattle_id:
         q = q.filter(MilkTest.cattle_id == cattle_id)
     if verdict:
@@ -194,8 +211,8 @@ def list_tests(cattle_id: Optional[int] = None, verdict: Optional[str] = None, d
 
 
 @router.get("/stats", summary="Milk quality summary stats")
-def milk_stats(db: Session = Depends(get_db)):
-    tests = db.query(MilkTest).all()
+def milk_stats(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tests = db.query(MilkTest).filter(MilkTest.farm_id == user.farm_id).all()
     if not tests:
         return {"total": 0, "pass_rate": 0, "avg_purity": 0}
     passed = [t for t in tests if t.verdict == "pass"]

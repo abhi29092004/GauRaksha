@@ -1,12 +1,14 @@
-import { Routes, Route } from 'react-router-dom'
+import { Navigate, Outlet, Route, Routes } from 'react-router-dom'
 import { Component } from 'react'
 import Navbar from './components/Navbar'
-import LandingPage from './pages/LandingPage'
+import AuthPage from './pages/AuthPage'
+import AccountPage from './pages/AccountPage'
 import Dashboard from './pages/Dashboard'
 import Health from './pages/Health'
 import Vet from './pages/Vet'
 import Milk from './pages/Milk'
 import Finance from './pages/Finance'
+import { AuthProvider, RequireAuth, RequireGuest } from './context/AuthContext'
 
 class ErrorBoundary extends Component {
   constructor(props) { super(props); this.state = { error: null } }
@@ -32,27 +34,33 @@ class ErrorBoundary extends Component {
 
 export default function App() {
   return (
-    <Routes>
-      {/* Landing page — no navbar/sidebar */}
-      <Route path="/home" element={<LandingPage />} />
+    <AuthProvider>
+      <Routes>
+        <Route element={<RequireGuest />}>
+          <Route path="/signup" element={<AuthPage mode="signup" />} />
+          <Route path="/signin" element={<AuthPage mode="signin" />} />
+        </Route>
 
-      {/* Dashboard app — with navbar + sidebar */}
-      <Route path="/*" element={
-        <div className="flex min-h-screen" style={{ background: 'var(--bg)' }}>
-          <Navbar />
-          <main className="flex-1 lg:ml-60 min-h-screen overflow-x-hidden main-content">
-            <ErrorBoundary>
-              <Routes>
-                <Route path="/"        element={<Dashboard />} />
-                <Route path="/health"  element={<Health />} />
-                <Route path="/vet"     element={<Vet />} />
-                <Route path="/milk"    element={<Milk />} />
-                <Route path="/finance" element={<Finance />} />
-              </Routes>
-            </ErrorBoundary>
-          </main>
-        </div>
-      } />
-    </Routes>
+        <Route element={<RequireAuth />}>
+          <Route element={
+            <div className="flex min-h-screen" style={{ background: 'var(--bg)' }}>
+              <Navbar />
+              <main className="flex-1 lg:ml-60 min-h-screen overflow-x-hidden main-content">
+                <ErrorBoundary><Outlet /></ErrorBoundary>
+              </main>
+            </div>
+          }>
+            <Route path="/" element={<Dashboard />} />
+            <Route path="/health" element={<Health />} />
+            <Route path="/vet" element={<Vet />} />
+            <Route path="/milk" element={<Milk />} />
+            <Route path="/finance" element={<Finance />} />
+            <Route path="/account" element={<AccountPage />} />
+          </Route>
+        </Route>
+
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </AuthProvider>
   )
 }

@@ -9,6 +9,6 @@ pydantic==2.7.1
 scikit-learn==1.4.2
 pandas==2.2.2
 numpy==1.26.4
-prophet==1.1.5
+openpyxl==3.1.5
 flwr==1.8.0
 reportlab==4.2.0

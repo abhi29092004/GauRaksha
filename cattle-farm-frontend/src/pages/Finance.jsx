@@ -1,15 +1,25 @@
 import { useState, useEffect } from 'react'
 import { financeAPI } from '../services/api'
-import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
+import {
+  BarChart3,
+  CircleDollarSign,
+  FilePenLine,
+  Medal,
+  Milk,
+  TrendingDown,
+  TrendingUp,
+  Trophy,
+  UsersRound,
+  WalletCards,
+} from 'lucide-react'
 
-const TAB_LABELS = {
-  dashboard: '📊 Dashboard',
-  record:    '✏️ Record',
-  plreport:  '📈 P&L Report',
-  ranking:   '🏆 Ranking',
-  forecast:  '🔮 Forecast',
-  buyers:    '🤝 Buyers',
-}
+const TABS = [
+  { id: 'dashboard', label: 'Dashboard', Icon: BarChart3 },
+  { id: 'record', label: 'Record', Icon: FilePenLine },
+  { id: 'plreport', label: 'P&L Report', Icon: TrendingUp },
+  { id: 'ranking', label: 'Ranking', Icon: Trophy },
+  { id: 'buyers', label: 'Buyers', Icon: UsersRound },
+]
 
 const amtColor = a => a >= 0 ? 'var(--green)' : 'var(--red)'
 
@@ -19,21 +29,29 @@ export default function Finance() {
   const [ledger, setLedger]     = useState([])
   const [pl, setPL]             = useState(null)
   const [ranking, setRanking]   = useState([])
-  const [forecast, setForecast] = useState([])
   const [buyers, setBuyers]     = useState([])
+  const [plError, setPLError]   = useState('')
+  const [year, setYear]         = useState(new Date().getFullYear())
+  const [month, setMonth]       = useState(new Date().getMonth() + 1)
   const [saleForm, setSale]     = useState({ litres:'', price_per_litre:'', buyer_name:'' })
   const [expForm, setExp]       = useState({ record_type:'feed', description:'', amount:'' })
   const [buyerForm, setBuyer]   = useState({ name:'', phone:'', location:'', buyer_type:'dairy', avg_price:'' })
-  const now = new Date()
-
   useEffect(() => {
     financeAPI.getDashboard().then(r => setDash(r.data)).catch(() => {})
     financeAPI.getLedger().then(r => setLedger(r.data)).catch(() => {})
-    financeAPI.getPLReport(now.getFullYear(), now.getMonth()+1).then(r => setPL(r.data)).catch(() => {})
     financeAPI.getAnimalRank().then(r => setRanking(r.data.animals || [])).catch(() => {})
-    financeAPI.getForecast().then(r => setForecast(r.data.forecast?.slice(0,14) || [])).catch(() => {})
     financeAPI.getBuyers().then(r => setBuyers(r.data)).catch(() => {})
   }, [])
+
+  useEffect(() => {
+    setPLError('')
+    financeAPI.getPLReport(year, month)
+      .then(r => setPL(r.data))
+      .catch(e => {
+        setPL(null)
+        setPLError(e.response?.data?.detail || 'Could not load the report. Check the connection and try again.')
+      })
+  }, [year, month])
 
   const recordSale = async () => {
     if (!saleForm.litres || !saleForm.price_per_litre) return alert('Fill litres and price')
@@ -77,35 +95,25 @@ export default function Finance() {
     <div style={{ padding: 'clamp(1rem,3vw,2rem)', maxWidth: 1160, margin: '0 auto' }}>
 
       {/* ── Page Header ── */}
-      <div style={{ marginBottom: '2rem' }} className="animate-fade-up">
-        <div style={{
-          display: 'inline-flex', alignItems: 'center', gap: 8,
-          padding: '5px 16px', borderRadius: 24,
-          background: 'rgba(193,117,46,0.10)',
-          border: '1px solid rgba(193,117,46,0.26)',
-          fontFamily: 'JetBrains Mono, monospace',
-          fontSize: 10.5, letterSpacing: '0.13em', color: 'var(--amber)',
-          textTransform: 'uppercase', marginBottom: '1rem',
-        }}>
-          
-        </div>
+      <div style={{ marginBottom: '1rem' }} className="animate-fade-up">
         <h1 className="font-display" style={{
           fontSize: 'clamp(26px,4.5vw,36px)',
           fontWeight: 800, color: 'var(--text)',
           letterSpacing: '-0.027em', lineHeight: 1.08, marginBottom: '0.6rem',
         }}>
-          Finance Manager
+          Farm finances
         </h1>
         <p style={{ fontSize: 14, color: 'var(--text2)' }}>
-          Prophet forecast · P&L · Per-animal ranking · Buyer directory
+          Record income and costs, review monthly reports, rank recorded animal transactions, and manage buyers.
         </p>
       </div>
 
       {/* ── Tabs ── */}
       <div style={{ display:'flex', gap:8, marginBottom:'1.75rem', flexWrap:'wrap' }}>
-        {Object.entries(TAB_LABELS).map(([id, label]) => (
+        {TABS.map(({ id, label, Icon }) => (
           <button key={id} onClick={() => setTab(id)} className={`module-tab${tab===id?' active':''}`}
-            style={{ fontSize:12.5 }}>
+            style={{ fontSize:12.5, display:'inline-flex', alignItems:'center', gap:7 }}>
+            <Icon size={15} strokeWidth={1.8} aria-hidden="true" />
             {label}
           </button>
         ))}
@@ -117,20 +125,20 @@ export default function Finance() {
           {/* Stat cards */}
           <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(190px,1fr))', gap:12, marginBottom:'1.5rem' }}>
             {[
-              { label:"Today's Income",   value:`₹${dashboard?.today?.income ?? 0}`,   color:'var(--green)', icon:'📈', sub:'Gross earned today' },
-              { label:"Today's Expenses", value:`₹${dashboard?.today?.expenses ?? 0}`, color:'var(--red)',   icon:'📉', sub:'Spent today'        },
-              { label:"Month Net",        value:`₹${dashboard?.this_month?.net ?? 0}`, color:'var(--amber)', icon:'💰', sub:'Net this month'     },
-              { label:"Total Milk (L)",   value: dashboard?.total_milk_litres ?? 0,     color:'var(--blue)',  icon:'🥛', sub:'Litres recorded'   },
-            ].map(({ label, value, color, icon, sub }) => (
+              { label:"Today's Income",   value:`₹${dashboard?.today?.income ?? 0}`,   color:'var(--green)', Icon:TrendingUp, sub:'Gross earned today' },
+              { label:"Today's Expenses", value:`₹${dashboard?.today?.expenses ?? 0}`, color:'var(--red)',   Icon:TrendingDown, sub:'Spent today' },
+              { label:"Month Net",        value:`₹${dashboard?.this_month?.net ?? 0}`, color:'var(--amber)', Icon:WalletCards, sub:'Net this month' },
+              { label:"Total Milk (L)",   value: dashboard?.total_milk_litres ?? 0,     color:'var(--blue)',  Icon:Milk, sub:'Litres recorded' },
+            ].map(({ label, value, color, Icon, sub }) => (
               <div key={label} className="card stat-card" style={{ padding:'1.4rem', '--accent-color':color }}>
                 <div style={{
                   width:42, height:42, borderRadius:10,
                   background:`color-mix(in srgb, ${color} 12%, transparent)`,
                   border:`1px solid color-mix(in srgb, ${color} 24%, transparent)`,
                   display:'flex', alignItems:'center', justifyContent:'center',
-                  fontSize:20, marginBottom:14,
+                  marginBottom:14,
                 }}>
-                  {icon}
+                  <Icon size={20} strokeWidth={1.8} aria-hidden="true" />
                 </div>
                 <p style={{ fontSize:26, fontWeight:800, color, fontFamily:'Syne,sans-serif', lineHeight:1.1, marginBottom:4 }}>{value}</p>
                 <p style={{ fontSize:12.5, fontWeight:600, color:'var(--text)', marginBottom:2 }}>{label}</p>
@@ -187,7 +195,7 @@ export default function Finance() {
             <FieldInput label="Buyer Name" value={saleForm.buyer_name} placeholder="Nandini Dairy"
               onChange={e => setSale({...saleForm, buyer_name:e.target.value})} />
             <button className="btn-primary" style={{ width:'100%', justifyContent:'center' }} onClick={recordSale}>
-              💰 Record Sale
+              <CircleDollarSign size={16} aria-hidden="true" /> Record Sale
             </button>
           </div>
 
@@ -211,7 +219,7 @@ export default function Finance() {
             <FieldInput label="Amount ₹" value={expForm.amount} type="number" placeholder="500"
               onChange={e => setExp({...expForm, amount:e.target.value})} />
             <button className="btn-ghost" style={{ width:'100%', justifyContent:'center' }} onClick={recordExp}>
-              📉 Record Expense
+              <TrendingDown size={16} aria-hidden="true" /> Record Expense
             </button>
           </div>
         </div>
@@ -220,10 +228,27 @@ export default function Finance() {
       {/* ══ P&L REPORT ══ */}
       {tab === 'plreport' && (
         <div className="card animate-fade-up" style={{ padding:'1.75rem' }}>
-          <p className="section-tag">Profit & Loss</p>
           <h3 className="font-display" style={{ fontSize:17, fontWeight:700, color:'var(--text)', marginBottom:'1.5rem' }}>
             Monthly P&L Report
           </h3>
+          <div style={{ display:'flex', gap:12, flexWrap:'wrap', marginBottom:20 }}>
+            <div>
+              <label htmlFor="report-month">Month</label>
+              <select id="report-month" value={month} onChange={event => setMonth(Number(event.target.value))}>
+                {Array.from({ length: 12 }, (_, index) => (
+                  <option key={index + 1} value={index + 1}>
+                    {new Date(2000, index, 1).toLocaleString(undefined, { month: 'long' })}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="report-year">Year</label>
+              <input id="report-year" type="number" min="2000" max="2100" value={year}
+                onChange={event => setYear(Number(event.target.value))} />
+            </div>
+          </div>
+          {plError && <p role="alert" style={{ color:'var(--red)', marginBottom:16 }}>{plError}</p>}
           {pl ? (
             <div>
               <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(160px,1fr))', gap:10, marginBottom:'1.5rem' }}>
@@ -246,12 +271,23 @@ export default function Finance() {
               <p style={{ fontSize:11, color:'var(--text3)', fontFamily:'JetBrains Mono,monospace' }}>
                 Period: {pl.month}/{pl.year}
               </p>
+              <h4 style={{ color:'var(--text)', fontSize:14, marginTop:22, marginBottom:8 }}>Transaction breakdown</h4>
+              {Object.keys(pl.breakdown || {}).length === 0 ? (
+                <p style={{ color:'var(--text3)', fontSize:13 }}>No transactions in this period.</p>
+              ) : (
+                Object.entries(pl.breakdown).map(([category, amount]) => (
+                  <div key={category} style={{ display:'flex', justifyContent:'space-between', padding:'9px 0', borderBottom:'1px solid var(--border)' }}>
+                    <span style={{ color:'var(--text2)', textTransform:'capitalize' }}>{category.replaceAll('_', ' ')}</span>
+                    <strong style={{ color:amtColor(amount), fontVariantNumeric:'tabular-nums' }}>
+                      {amount < 0 ? '−' : ''}₹{Math.abs(amount).toFixed(2)}
+                    </strong>
+                  </div>
+                ))
+              )}
             </div>
           ) : (
             <div className="empty-state">
-              <div className="empty-icon">📈</div>
-              <p>No P&L data yet</p>
-              <small>Record some sales and expenses to generate report</small>
+              {!plError && <><p>No transactions in this period</p><small>Record a sale or expense to populate the monthly report.</small></>}
             </div>
           )}
         </div>
@@ -266,7 +302,7 @@ export default function Finance() {
           {ranking.length === 0 ? (
             <div className="card">
               <div className="empty-state">
-                <div className="empty-icon">🏆</div>
+                <div className="empty-icon"><Trophy size={36} strokeWidth={1.7} aria-hidden="true" /></div>
                 <p>No ranking data yet</p>
                 <small>Record some sales first to generate rankings</small>
               </div>
@@ -288,7 +324,7 @@ export default function Finance() {
                   <div style={{ flex:1 }}>
                     <p style={{ fontWeight:600, color:'var(--text)', fontSize:14 }}>
                       {a.tag_number}{a.name ? ` — ${a.name}` : ''}
-                      {a.rank === 1 && <span style={{ marginLeft:8, fontSize:13 }}>🥇</span>}
+                      {a.rank === 1 && <Medal size={15} style={{ marginLeft:8, verticalAlign:'-2px' }} aria-hidden="true" />}
                     </p>
                     <p style={{ fontSize:12, color:'var(--text3)', marginTop:3, fontFamily:'JetBrains Mono,monospace' }}>
                       {a.breed} · {a.total_litres}L produced
@@ -302,43 +338,6 @@ export default function Finance() {
                   </div>
                 </div>
               ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ══ FORECAST ══ */}
-      {tab === 'forecast' && (
-        <div className="card animate-fade-up" style={{ padding:'1.75rem' }}>
-          <p className="section-tag">Prediction</p>
-          <h3 className="font-display" style={{ fontSize:17, fontWeight:700, color:'var(--text)', marginBottom:'1.5rem' }}>
-            14-Day Milk Price Forecast <span style={{ fontSize:13, fontFamily:'JetBrains Mono,monospace', color:'var(--text3)' }}>(₹/Litre)</span>
-          </h3>
-          {forecast.length > 0 ? (
-            <ResponsiveContainer width="100%" height={300}>
-              <LineChart data={forecast} margin={{ top:4, right:0, bottom:0, left:-10 }}>
-                <XAxis dataKey="date"
-                  tick={{ fill:'var(--text3)', fontSize:11, fontFamily:'JetBrains Mono,monospace' }}
-                  axisLine={false} tickLine={false}
-                  tickFormatter={d => d.slice(5)} />
-                <YAxis
-                  tick={{ fill:'var(--text3)', fontSize:11 }}
-                  axisLine={false} tickLine={false} domain={['auto','auto']} />
-                <Tooltip
-                  contentStyle={{ background:'rgba(15,26,18,0.96)', border:'1px solid rgba(47,143,124,0.2)', borderRadius:10, fontSize:12 }}
-                  labelStyle={{ color:'var(--text3)', fontFamily:'JetBrains Mono,monospace' }}
-                  itemStyle={{ color:'var(--green)' }}
-                />
-                <Line type="monotone" dataKey="predicted" stroke="var(--green)" strokeWidth={2.5} dot={false} name="Predicted ₹" />
-                <Line type="monotone" dataKey="upper"     stroke="var(--text3)" strokeWidth={1} strokeDasharray="4 4" dot={false} name="Upper bound" />
-                <Line type="monotone" dataKey="lower"     stroke="var(--text3)" strokeWidth={1} strokeDasharray="4 4" dot={false} name="Lower bound" />
-              </LineChart>
-            </ResponsiveContainer>
-          ) : (
-            <div className="empty-state">
-              <div className="empty-icon">📈</div>
-              <p>Forecast not available yet</p>
-              <small>Need 10+ milk sale records to activate Prophet forecast</small>
             </div>
           )}
         </div>

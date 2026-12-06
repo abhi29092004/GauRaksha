@@ -1,0 +1,26 @@
+{
+  "source": "Production, physiological and behavioral data of dairy cows, Zenodo 18462150",
+  "license": "CC BY 4.0",
+  "target": "Expert-assigned locomotion score (1\u20134)",
+  "model": "random_forest",
+  "records": 4467,
+  "animals": 209,
+  "holdout_animals": 42,
+  "cross_validation_mae_score": {
+    "random_forest": 0.164,
+    "extra_trees": 0.165,
+    "hist_gradient_boosting": 0.169
+  },
+  "validation": {
+    "mae_score": 0.258,
+    "rmse_score": 0.483,
+    "r2": 0.0997
+  },
+  "baseline": {
+    "mae_score": 0.287,
+    "rmse_score": 0.585,
+    "r2": -0.3183
+  },
+  "deployable": true,
+  "validation_method": "Animal-grouped holdout; no animal identifiers used as features"
+}
